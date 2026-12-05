@@ -53,18 +53,27 @@ func setTempDir(t *testing.T) string {
 	return dir
 }
 
-func newUploadRequest(t *testing.T) *http.Request {
+type uploadPart struct{ name, content string }
+
+func newUploadRequest(t *testing.T, files ...uploadPart) *http.Request {
 	t.Helper()
 
 	body := &bytes.Buffer{}
 	form := multipart.NewWriter(body)
 	_ = form.WriteField("x", "10")
 	_ = form.WriteField("y", "20")
-	part, err := form.CreateFormFile("files", "secret.txt")
-	if err != nil {
-		t.Fatalf("could not create form file: %v", err)
+	if len(files) == 0 {
+		files = []uploadPart{{"secret.txt", "secret"}}
 	}
-	_, _ = part.Write([]byte("secret"))
+	for _, file := range files {
+		part, err := form.CreateFormFile("files", file.name)
+		if err != nil {
+			t.Fatalf("could not create form file: %v", err)
+		}
+		if _, err := part.Write([]byte(file.content)); err != nil {
+			t.Fatalf("could not write form file: %v", err)
+		}
+	}
 	if err := form.Close(); err != nil {
 		t.Fatalf("could not close form: %v", err)
 	}
@@ -110,6 +119,49 @@ func TestUploadRemovesFilesWhenHandoverFails(t *testing.T) {
 				t.Fatalf("desktop got %d files, want 1", len(desktop.received))
 			}
 			assertEmptyDir(t, tmp)
+		})
+	}
+}
+
+func TestUploadPreservesDuplicateFilenames(t *testing.T) {
+	for _, tt := range uploadHandlers {
+		t.Run(tt.name, func(t *testing.T) {
+			setTempDir(t)
+			desktop := &fakeDesktop{dropOk: true}
+			h := &RoomHandler{desktop: desktop}
+			r := newUploadRequest(t,
+				uploadPart{"same.txt", "left\n"},
+				uploadPart{"same.txt", "right\n"},
+				uploadPart{"same (1).txt", "original suffixed name\n"},
+				uploadPart{"same.txt", ""},
+				uploadPart{"名称.bin", "\x00\xff"},
+			)
+			if err := tt.upload(h, httptest.NewRecorder(), r); err != nil {
+				t.Fatalf("upload failed: %v", err)
+			}
+
+			want := map[string]string{
+				"same.txt":     "left\n",
+				"same (2).txt": "right\n",
+				"same (1).txt": "original suffixed name\n",
+				"same (3).txt": "",
+				"名称.bin":       "\x00\xff",
+			}
+			for _, filename := range desktop.received {
+				name := filepath.Base(filename)
+				content, found := want[name]
+				if !found {
+					t.Fatalf("unexpected or repeated staged name: %q", name)
+				}
+				data, err := os.ReadFile(filename)
+				if err != nil || string(data) != content {
+					t.Errorf("%s: got %q (%v), want %q", name, data, err, content)
+				}
+				delete(want, name)
+			}
+			if len(want) != 0 {
+				t.Errorf("files not handed over: %v", want)
+			}
 		})
 	}
 }

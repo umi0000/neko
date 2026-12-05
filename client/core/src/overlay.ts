@@ -150,16 +150,28 @@ export class Overlay {
       this.keyboard.reset()
     })
     for (const ev of Object.keys(TOUCH_PHASE)) on(input, ev, (e) => this.onTouch(e), { passive: false })
-    on(
-      input,
-      'dragover',
-      stop((e) => this.onMove(e)),
-    )
-    on(
-      input,
-      'drop',
-      stop((e) => this.onDrop(e)),
-    )
+    on(input, 'dragover', (e: DragEvent) => {
+      if (!e.dataTransfer?.types.includes('Files')) return
+      e.preventDefault()
+      e.stopPropagation()
+      e.dataTransfer.dropEffect = this.dropPosition(e) ? 'copy' : 'none'
+    })
+    on(input, 'drop', (e: DragEvent) => {
+      if (!e.dataTransfer?.types.includes('Files')) return
+      e.preventDefault()
+      e.stopPropagation()
+      this.onDrop(e)
+    })
+    // Dropping onto the letterbox should neither upload a file nor navigate away from the room.
+    if (box.parentElement) {
+      const reject = (e: DragEvent) => {
+        if (!e.dataTransfer?.types.includes('Files')) return
+        e.preventDefault()
+        e.dataTransfer.dropEffect = 'none'
+      }
+      on(box.parentElement, 'dragover', reject)
+      on(box.parentElement, 'drop', reject)
+    }
     // text that arrives as input or composition events (IME, on-screen keyboards) is typed as
     // key events by the Guacamole keyboard; the textarea only has to be emptied afterwards
     on(input, 'input', (e) => !e.isComposing && (this.input.value = ''))
@@ -352,11 +364,22 @@ export class Overlay {
     }
   }
 
-  private onDrop(e: DragEvent) {
+  private dropPosition(e: DragEvent): Pos | undefined {
+    if (!this.visible || !this.interactive || this.client.state.connection.status !== 'connected') return
     if (!this.client.controlling && !this.client.implicitControl) return
-    // dropped folders are skipped; walking webkitGetAsEntry() would be needed for them
+    const r = this.canvas.getBoundingClientRect()
+    const x = e.clientX - r.left
+    const y = e.clientY - r.top
+    if (x < 0 || y < 0 || x >= r.width || y >= r.height) return
+    const { width, height } = this.client.state.screen.size
+    return { x: Math.floor((x / r.width) * width), y: Math.floor((y / r.height) * height) }
+  }
+
+  private onDrop(e: DragEvent) {
+    const pos = this.dropPosition(e)
+    if (!pos) return
     const files = [...(e.dataTransfer?.files ?? [])]
-    if (files.length) this.client.uploadDrop({ ...this.pos(e), files })
+    if (files.length) void this.client.uploadDrop({ ...pos, files })
   }
 
   /////////////////////////////

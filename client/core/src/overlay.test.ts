@@ -177,6 +177,39 @@ test('attaching twice replaces the first attachment: one set of elements, listen
   assert.equal(windowListeners.mouseup.size, 0)
 })
 
+test('file drops use the scaled video position and do not upload outside it or when controls are locked', async () => {
+  const { client, area, box, overlay, canvas, textarea } = setup()
+  const uploads: unknown[] = []
+  client.uploadDrop = async (upload) => {
+    uploads.push(upload)
+  }
+  // The test browser supplies FakeElement in place of the DOM element.
+  overlay.attach(box as unknown as HTMLElement)
+  laidOut(canvas())
+  await host(client)
+  const files = [new File(['native file payload'], 'drop.txt')]
+  const dataTransfer = { types: ['Files'], files, dropEffect: 'none' }
+  const middle = { clientX: 490, clientY: 290, dataTransfer }
+  textarea().dispatch('dragover', middle)
+  assert.equal(dataTransfer.dropEffect, 'copy')
+  textarea().dispatch('drop', middle)
+  textarea().dispatch('drop', { ...middle, clientX: 970 })
+  textarea().dispatch('drop', { ...middle, clientY: 19 })
+
+  let blockedNavigation = false
+  area.dispatch('drop', { ...middle, preventDefault: () => (blockedNavigation = true) })
+  assert.equal(blockedNavigation, true)
+  assert.equal(dataTransfer.dropEffect, 'none')
+
+  textarea().dispatch('drop', { ...middle, clientX: 969.9, clientY: 559.9 })
+  patch(client, 'control', { locked: true })
+  textarea().dispatch('drop', middle)
+  assert.deepEqual(uploads, [
+    { x: 960, y: 540, files },
+    { x: 1919, y: 1079, files },
+  ])
+})
+
 test('keyboard: the browser’s keydown/keypress/keyup on the textarea reach client.input.key as the X11 keysym, only while hosting and unlocked', async () => {
   const { client, calls, box, overlay, textarea } = setup()
   overlay.attach(box as any)

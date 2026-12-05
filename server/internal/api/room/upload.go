@@ -1,19 +1,21 @@
 package room
 
 import (
+	"errors"
+	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"path"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/rs/zerolog/log"
 
 	"github.com/m1k1o/neko/server/pkg/utils"
 )
-
-// TODO: Extract file uploading to custom utility.
 
 // maximum upload size of 32 MB
 const multipartFormMaxMemory = 32 << 20
@@ -33,6 +35,65 @@ func removeUploadDir(dir string, handedOver bool) {
 	if err := os.RemoveAll(dir); err != nil {
 		log.Err(err).Str("dir", dir).Msg("unable to remove upload directory")
 	}
+}
+
+// Reserve the original names before picking suffixes so a duplicate cannot steal
+// the original name of another file in the same request.
+func stageUploadedFiles(dir string, uploads []*multipart.FileHeader) ([]string, error) {
+	names := make(map[string]int, len(uploads))
+	for _, upload := range uploads {
+		name := upload.Filename
+		if name == "" || name == "." || name == ".." || name == "/" || path.Base(name) != name {
+			return nil, errors.New("invalid uploaded file name")
+		}
+		names[name] = 0
+	}
+
+	files := make([]string, 0, len(uploads))
+	for _, upload := range uploads {
+		original := upload.Filename
+		name := original
+		if names[original] == 0 {
+			names[original] = 1
+		} else {
+			ext := path.Ext(original)
+			if ext == original {
+				ext = ""
+			}
+			stem := strings.TrimSuffix(original, ext)
+			for i := names[original]; ; i++ {
+				candidate := fmt.Sprintf("%s (%d)%s", stem, i, ext)
+				if _, taken := names[candidate]; !taken {
+					name = candidate
+					names[name] = 1
+					names[original] = i + 1
+					break
+				}
+			}
+		}
+
+		filename := path.Join(dir, name)
+		if err := writeUploadedFile(filename, upload); err != nil {
+			return nil, err
+		}
+		files = append(files, filename)
+	}
+	return files, nil
+}
+
+func writeUploadedFile(filename string, upload *multipart.FileHeader) error {
+	src, err := upload.Open()
+	if err != nil {
+		return fmt.Errorf("open uploaded file: %w", err)
+	}
+	defer src.Close()
+
+	dst, err := os.OpenFile(filename, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return fmt.Errorf("create staged file: %w", err)
+	}
+	_, copyErr := io.Copy(dst, src)
+	return errors.Join(copyErr, dst.Close())
 }
 
 func (h *RoomHandler) uploadDrop(w http.ResponseWriter, r *http.Request) error {
@@ -73,36 +134,9 @@ func (h *RoomHandler) uploadDrop(w http.ResponseWriter, r *http.Request) error {
 	handedOver := false
 	defer func() { removeUploadDir(dir, handedOver) }()
 
-	files := []string{}
-	for _, req_file := range req_files {
-		path := path.Join(dir, req_file.Filename)
-
-		srcFile, err := req_file.Open()
-		if err != nil {
-			return utils.HttpInternalServerError().
-				WithInternalErr(err).
-				WithInternalMsg("unable to open uploaded file")
-		}
-
-		defer srcFile.Close()
-
-		dstFile, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
-		if err != nil {
-			return utils.HttpInternalServerError().
-				WithInternalErr(err).
-				WithInternalMsg("unable to open destination file")
-		}
-
-		defer dstFile.Close()
-
-		_, err = io.Copy(dstFile, srcFile)
-		if err != nil {
-			return utils.HttpInternalServerError().
-				WithInternalErr(err).
-				WithInternalMsg("unable to copy uploaded file to destination file")
-		}
-
-		files = append(files, path)
+	files, err := stageUploadedFiles(dir, req_files)
+	if err != nil {
+		return utils.HttpInternalServerError().WithInternalErr(err).WithInternalMsg("unable to stage uploaded files")
 	}
 
 	if !h.desktop.DropFiles(X, Y, files) {
@@ -147,33 +181,8 @@ func (h *RoomHandler) uploadDialogPost(w http.ResponseWriter, r *http.Request) e
 	handedOver := false
 	defer func() { removeUploadDir(dir, handedOver) }()
 
-	for _, req_file := range req_files {
-		path := path.Join(dir, req_file.Filename)
-
-		srcFile, err := req_file.Open()
-		if err != nil {
-			return utils.HttpInternalServerError().
-				WithInternalErr(err).
-				WithInternalMsg("unable to open uploaded file")
-		}
-
-		defer srcFile.Close()
-
-		dstFile, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
-		if err != nil {
-			return utils.HttpInternalServerError().
-				WithInternalErr(err).
-				WithInternalMsg("unable to open destination file")
-		}
-
-		defer dstFile.Close()
-
-		_, err = io.Copy(dstFile, srcFile)
-		if err != nil {
-			return utils.HttpInternalServerError().
-				WithInternalErr(err).
-				WithInternalMsg("unable to copy uploaded file to destination file")
-		}
+	if _, err := stageUploadedFiles(dir, req_files); err != nil {
+		return utils.HttpInternalServerError().WithInternalErr(err).WithInternalMsg("unable to stage uploaded files")
 	}
 
 	if err := h.desktop.HandleFileChooserDialog(dir); err != nil {
